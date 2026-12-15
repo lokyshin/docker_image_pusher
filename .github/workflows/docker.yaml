@@ -1,12 +1,17 @@
 name: Docker 镜像同步器
 
 on:
-  # 定时任务：每天北京时间凌晨2点执行（UTC 18:00）
+  # 定时任务：每天北京时间凌晨 2 点（UTC 18:00）
   schedule:
     - cron: '0 18 * * *'
-  
+
   # 手动触发
   workflow_dispatch:
+
+# 防止定时任务与手动触发重叠跑两份
+concurrency:
+  group: docker-image-pusher
+  cancel-in-progress: false
 
 env:
   ALIYUN_REGISTRY: "${{ secrets.ALIYUN_REGISTRY }}"
@@ -15,208 +20,144 @@ env:
   ALIYUN_REGISTRY_PASSWORD: "${{ secrets.ALIYUN_REGISTRY_PASSWORD }}"
 
 jobs:
-  # ============================================
-  # 任务1：环境清理（始终第一个运行）
-  # ============================================
-  cleanup:
-    name: 🧹 环境清理
+  # 单 job：清理 / 扩容 / 同步必须在同一个 runner 上，拆成多个 job 会各自拿到一台全新空机
+  sync:
+    name: 🚀 同步 Docker 镜像
     runs-on: ubuntu-latest
-    
-    steps:
-      - name: ⚡ 深度清理 Runner 环境
-        run: |
-          echo "================================================================"
-          echo "开始深度清理 GitHub Actions 环境"
-          echo "================================================================"
-          
-          # 显示清理前状态
-          echo "清理前磁盘状态："
-          df -h | head -5
-          echo ""
-          
-          # 1. 清理诊断日志目录（关键：防止日志累积导致空间不足）
-          echo "1. 清理诊断日志..."
-          sudo rm -rf /home/runner/actions-runner/_diag/* 2>/dev/null || true
-          sudo rm -rf /home/runner/actions-runner/cached/_diag/* 2>/dev/null || true
-          sudo find /home/runner -name "*.log" -type f -delete 2>/dev/null || true
-          
-          # 2. 清理工作目录
-          echo "2. 清理工作目录..."
-          sudo rm -rf /home/runner/actions-runner/_work/* 2>/dev/null || true
-          
-          # 3. 清理系统缓存和临时文件
-          echo "3. 清理缓存和临时文件..."
-          sudo rm -rf /home/runner/.cache/* 2>/dev/null || true
-          sudo rm -rf /home/runner/.npm/* 2>/dev/null || true
-          sudo rm -rf /home/runner/.m2/* 2>/dev/null || true
-          sudo rm -rf /tmp/* /var/tmp/* 2>/dev/null || true
-          
-          # 4. 停止并清理 Docker
-          echo "4. 清理 Docker..."
-          docker stop $(docker ps -q) 2>/dev/null || true
-          docker rm -f $(docker ps -aq) 2>/dev/null || true
-          docker rmi -f $(docker images -q) 2>/dev/null || true
-          docker system prune -a -f --volumes 2>/dev/null || true
-          docker volume prune -f 2>/dev/null || true
-          
-          # 5. 释放系统缓存
-          echo "5. 释放系统缓存..."
-          sudo sync
-          sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches' 2>/dev/null || true
-          
-          # 显示清理后状态
-          echo ""
-          echo "清理后磁盘状态："
-          df -h | head -5
-          echo "================================================================"
-          echo "✅ 环境清理完成"
-          echo "================================================================"
+    # 硬上限，兜底任何没被 timeout 拦住的挂死（默认 360 分钟太长）
+    timeout-minutes: 240
 
-  # ============================================
-  # 任务2：最大化构建空间（依赖清理完成）
-  # ============================================
-  maximize-space:
-    name: 📦 最大化构建空间
-    runs-on: ubuntu-latest
-    needs: cleanup  # 等待 cleanup 完成
-    
     steps:
-      - name: 最大化构建空间
-        uses: easimon/maximize-build-space@master
-        with:
-          root-reserve-mb: 512
-          swap-size-mb: 4096
-          remove-dotnet: 'true'
-          remove-haskell: 'true'
-          remove-android: 'true'
-          remove-codeql: 'true'
-          remove-docker-images: 'true'
-          remove-python: 'true'
-          remove-node: 'true'
-          remove-java: 'true'
-          remove-ruby: 'true'
-          remove-go: 'true'
-          remove-php: 'true'
-          remove-rust: 'true'
-
-  # ============================================
-  # 任务3：处理镜像（依赖空间最大化完成）
-  # ============================================
-  process-images:
-    name: 🚀 处理 Docker 镜像
-    runs-on: ubuntu-latest
-    needs: maximize-space  # 等待 maximize-space 完成
-    
-    steps:
-      # 启动 Docker
-      - name: 🐳 启动 Docker
-        run: |
-          sudo systemctl start docker
-          sleep 3
-          docker --version
-
-      # 检出代码
       - name: 📥 检出代码
         uses: actions/checkout@v5
         with:
           fetch-depth: 1
 
-      # 处理镜像
-      - name: 处理镜像列表
+      - name: 🐳 启动 Docker
         run: |
-          echo "================================================================"
-          echo "开始处理 Docker 镜像"
-          echo "================================================================"
-          
-          # 登录阿里云
-          echo "$ALIYUN_REGISTRY_PASSWORD" | docker login -u "$ALIYUN_REGISTRY_USER" --password-stdin "$ALIYUN_REGISTRY"
-          
-          # 检查镜像列表
+          docker version >/dev/null 2>&1 || { sudo systemctl start docker; sleep 3; }
+          docker version
+
+      - name: 处理镜像列表
+        shell: bash
+        run: |
+          set -uo pipefail
+
+          # 单次操作超时：先 SIGTERM，30 秒后 SIGKILL（没有 -k 时 docker CLI 不退出会一直挂着）
+          # 实测 push 是跨洋上传，单镜像可达 10 分钟以上，所以 push 上限放宽到 30 分钟
+          PULL_TIMEOUT=900
+          BUILD_TIMEOUT=900
+          PUSH_TIMEOUT=1800
+          KILL_GRACE=30
+
+          echo "================================================================="
+          echo "开始处理 Docker 镜像 | pull ${PULL_TIMEOUT}s / push ${PUSH_TIMEOUT}s / build ${BUILD_TIMEOUT}s (+${KILL_GRACE}s 硬杀)"
+          echo "================================================================="
+          df -h /
+
+          # 登录阿里云（加超时；失败直接退出，不要带着空凭证空跑）
+          if ! echo "$ALIYUN_REGISTRY_PASSWORD" | timeout -k 10 60 docker login -u "$ALIYUN_REGISTRY_USER" --password-stdin "$ALIYUN_REGISTRY"; then
+            echo "❌ 阿里云镜像仓库登录失败"
+            exit 1
+          fi
+
           if [ ! -f "images.txt" ]; then
             echo "❌ 找不到 images.txt 文件"
             exit 1
           fi
-          
-          # 预处理：移除空行和注释
-          grep -v '^\s*#' images.txt | grep -v '^\s*$' > images_clean.txt
+
+          grep -v '^[[:space:]]*#' images.txt | grep -v '^[[:space:]]*$' > images_clean.txt
           total=$(wc -l < images_clean.txt)
           echo "共 $total 个镜像需要处理"
           echo ""
-          
-          # 逐行处理
+
           success=0
           failed=0
           count=0
-          
+          failed_list=""
+
           while IFS= read -r image_line; do
             count=$((count + 1))
-            
             echo "----------------------------------------------------------------"
             echo "[$count/$total] 处理: $image_line"
-            
-            # 拉取镜像（带 15 分钟超时，防止网络挂死卡住整个工作流）
-            if timeout 900 docker pull "$image_line"; then
-              # 构建目标镜像名
+
+            # 拉取镜像（超时 + 硬杀；返回 124/137 说明卡死，跳过该镜像）
+            if timeout --foreground -k "$KILL_GRACE" "$PULL_TIMEOUT" docker pull "$image_line"; then
               clean_image="${image_line%%@*}"
               tag=$(basename "$clean_image")
               target="$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE/$tag"
-              
-              # 打标签
+
               docker tag "$clean_image" "$target"
-              
-              # 推送（带 15 分钟超时；失败时用单层构建重封装后重推）
-              # 单层构建生成标准 Docker v2 manifest + gzip 层，剥离 attestation/OCI 特殊格式
-              if timeout 900 docker push "$target"; then
+
+              if timeout --foreground -k "$KILL_GRACE" "$PUSH_TIMEOUT" docker push --quiet "$target"; then
                 echo "✅ 成功: $tag"
                 success=$((success + 1))
               else
-                echo "⚠️ 直接推送失败，尝试单层构建重封装后重推: $tag"
-                echo "FROM $clean_image" | docker build --provenance=false -t "$target" - 2>&1 | tail -2
-                if timeout 900 docker push "$target"; then
-                  echo "✅ 成功(重封装): $tag"
-                  success=$((success + 1))
+                rc=$?
+                echo "⚠️ 直接推送失败(rc=$rc)，尝试单层构建重封装后重推: $tag"
+                if printf 'FROM %s\n' "$clean_image" | timeout --foreground -k "$KILL_GRACE" "$BUILD_TIMEOUT" docker build --provenance=false -t "$target" - > /tmp/rebuild.log 2>&1; then
+                  tail -2 /tmp/rebuild.log
+                  if timeout --foreground -k "$KILL_GRACE" "$PUSH_TIMEOUT" docker push --quiet "$target"; then
+                    echo "✅ 成功(重封装): $tag"
+                    success=$((success + 1))
+                  else
+                    echo "❌ 推送失败(重封装后): $tag"
+                    failed=$((failed + 1))
+                    failed_list="$failed_list $tag"
+                  fi
                 else
-                  echo "❌ 推送失败: $tag"
+                  echo "❌ 重封装构建失败: $tag"
+                  tail -5 /tmp/rebuild.log
                   failed=$((failed + 1))
+                  failed_list="$failed_list $tag"
                 fi
               fi
-              
-              # 立即清理
+
               docker rmi -f "$clean_image" "$target" 2>/dev/null || true
-              
             else
-              echo "❌ 拉取失败: $image_line"
+              rc=$?
+              if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+                echo "⏱️ 拉取超时(${PULL_TIMEOUT}s，rc=$rc) 已强制结束: $image_line"
+              else
+                echo "❌ 拉取失败(rc=$rc): $image_line"
+              fi
               failed=$((failed + 1))
+              failed_list="$failed_list $image_line"
+              # 杀掉可能残留的拉取进程，避免占着 daemon 拖慢后续镜像
+              docker rmi -f "${image_line%%@*}" 2>/dev/null || true
             fi
-            
-            # 每3个镜像深度清理一次
+
+            # 每 3 个镜像清理一次
             if [ $((count % 3)) -eq 0 ]; then
               echo "--- 定期清理 ---"
               docker system prune -f 2>/dev/null || true
               docker builder prune -f 2>/dev/null || true
             fi
-            
-          done < images_clean.txt
-          
-          # 最终统计
-          echo ""
-          echo "================================================================"
-          echo "处理完成: 成功 $success, 失败 $failed, 总计 $total"
-          echo "================================================================"
-          
-          # 清理临时文件
-          rm -f images_clean.txt
-          
-          # 只要有失败就标记工作流失败（方便在 Actions 页面发现问题）
-          [ $failed -gt 0 ] && exit 1 || true
 
-      # 最终清理
+          done < images_clean.txt
+
+          echo ""
+          echo "================================================================="
+          echo "处理完成: 成功 $success, 失败 $failed, 总计 $total"
+          echo "================================================================="
+          df -h /
+
+          rm -f images_clean.txt
+
+          # 把结果写进 run summary，日志缺失时也能看到
+          {
+            echo "### Docker 镜像同步结果"
+            echo "- 成功: $success / 总计: $total"
+            echo "- 失败: $failed"
+            [ -n "$failed_list" ] && echo "- 失败列表:$failed_list"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # 只要有失败就标记工作流失败
+          [ "$failed" -gt 0 ] && exit 1 || true
+
       - name: 🧹 最终清理
         if: always()
         run: |
-          echo "执行最终清理..."
           docker stop $(docker ps -q) 2>/dev/null || true
           docker system prune -a -f --volumes 2>/dev/null || true
-          sudo rm -rf /tmp/* /var/tmp/* 2>/dev/null || true
-          sudo rm -rf /home/runner/actions-runner/_diag/* 2>/dev/null || true
           echo "清理完成"
