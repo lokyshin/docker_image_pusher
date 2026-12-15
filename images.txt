@@ -14,7 +14,7 @@ deluan/navidrome
 tailscale/tailscale
 jupyter/base-notebook:latest
 #termix2.0需要和guacd一起
-ghcr.io/lukegus/termix:latest
+# ghcr.io/lukegus/termix:latest  # 2026-12-15 #391: ACR 报 blob type invalid，重封装后仍失败；暂时注释
 guacamole/guacd:latest
 docker.io/library/python:3.11-slim
 docker.io/library/python:3.12-slim
