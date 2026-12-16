@@ -71,10 +71,11 @@ jobs:
           set -uo pipefail
 
           # 单次操作超时：先 SIGTERM，30 秒后 SIGKILL（没有 -k 时 docker CLI 不退出会一直挂着）
-          # 实测 push 是跨洋上传，单镜像可达 10 分钟以上，所以 push 上限放宽到 30 分钟
+          # 实测 push 是跨洋上传，单镜像可达 10 分钟以上；push 卡死时重试比死等更快（正常 6s）
           PULL_TIMEOUT=900
           BUILD_TIMEOUT=900
-          PUSH_TIMEOUT=1800
+          PUSH_TIMEOUT=900
+          PUSH_RETRY=3
           KILL_GRACE=30
 
           echo "================================================================="
@@ -116,15 +117,36 @@ jobs:
 
               docker tag "$clean_image" "$target"
 
-              if timeout --foreground -k "$KILL_GRACE" "$PUSH_TIMEOUT" docker push --quiet "$target"; then
+              # 推送：不用 --quiet，卡住时能看到进度停在哪一层
+              # 124/137 = 被 timeout 杀掉（上传挂起）→ 直接重试；其他 rc = 真实错误 → 走重封装
+              push_ok=0
+              rc=0
+              for attempt in $(seq 1 "$PUSH_RETRY"); do
+                if timeout --foreground -k "$KILL_GRACE" "$PUSH_TIMEOUT" docker push "$target"; then
+                  push_ok=1
+                  break
+                fi
+                rc=$?
+                if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+                  echo "⚠️ 推送挂起(${PUSH_TIMEOUT}s，rc=$rc)，第 ${attempt}/${PUSH_RETRY} 次"
+                  [ "$attempt" -lt "$PUSH_RETRY" ] && sleep 10
+                else
+                  echo "⚠️ 直接推送失败(rc=$rc)，转单层重封装: $tag"
+                  break
+                fi
+              done
+
+              if [ "$push_ok" -eq 1 ]; then
                 echo "✅ 成功: $tag"
                 success=$((success + 1))
+              elif [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+                echo "❌ 推送连续挂起 ${PUSH_RETRY} 次: $tag"
+                failed=$((failed + 1))
+                failed_list="$failed_list $tag"
               else
-                rc=$?
-                echo "⚠️ 直接推送失败(rc=$rc)，尝试单层构建重封装后重推: $tag"
                 if printf 'FROM %s\n' "$clean_image" | timeout --foreground -k "$KILL_GRACE" "$BUILD_TIMEOUT" docker build --provenance=false -t "$target" - > /tmp/rebuild.log 2>&1; then
                   tail -2 /tmp/rebuild.log
-                  if timeout --foreground -k "$KILL_GRACE" "$PUSH_TIMEOUT" docker push --quiet "$target"; then
+                  if timeout --foreground -k "$KILL_GRACE" "$PUSH_TIMEOUT" docker push "$target"; then
                     echo "✅ 成功(重封装): $tag"
                     success=$((success + 1))
                   else
