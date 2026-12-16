@@ -13,9 +13,11 @@ jeessy/ddns-go
 deluan/navidrome
 tailscale/tailscale
 jupyter/base-notebook:latest
-#termix2.0需要和guacd一起
-# ghcr.io/lukegus/termix:latest  # 2026-12-15 #391: ACR 报 blob type invalid，重封装后仍失败；暂时注释
-guacamole/guacd:latest
+# 2026-12-16 停用 termix + guacd（两者配套使用）：
+#   termix: ACR 报 blob type invalid，单层重封装后仍被拒收
+#   guacd:  ACR 上传会话长期挂起（Waiting 不动），删除仓库后仍复现
+# ghcr.io/lukegus/termix:latest
+# guacamole/guacd:latest
 docker.io/library/python:3.11-slim
 docker.io/library/python:3.12-slim
 registry.librechat.ai/danny-avila/librechat-dev:latest
