@@ -122,11 +122,12 @@ jobs:
               push_ok=0
               rc=0
               for attempt in $(seq 1 "$PUSH_RETRY"); do
-                if timeout --foreground -k "$KILL_GRACE" "$PUSH_TIMEOUT" docker push "$target"; then
+                timeout --foreground -k "$KILL_GRACE" "$PUSH_TIMEOUT" docker push "$target"
+                rc=$?
+                if [ "$rc" -eq 0 ]; then
                   push_ok=1
                   break
                 fi
-                rc=$?
                 if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
                   echo "⚠️ 推送挂起(${PUSH_TIMEOUT}s，rc=$rc)，第 ${attempt}/${PUSH_RETRY} 次"
                   [ "$attempt" -lt "$PUSH_RETRY" ] && sleep 10
